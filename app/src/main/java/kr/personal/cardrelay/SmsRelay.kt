@@ -3,7 +3,6 @@ package kr.personal.cardrelay
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.Notification
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -12,8 +11,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Telephony
-import android.service.notification.NotificationListenerService
-import android.service.notification.StatusBarNotification
 import android.telephony.SmsManager
 import android.telephony.SubscriptionManager
 import java.util.concurrent.Executors
@@ -39,13 +36,13 @@ internal fun Context.activeSims(): List<Sim> {
 }
 
 internal fun dispatch(
-    config: Config, permissionsGranted: Boolean, sims: List<Sim>, send: (Int) -> Unit,
+    number: String, sim: Int, permissionsGranted: Boolean, sims: List<Sim>, send: (Int) -> Unit,
 ): String? {
-    if (!config.valid()) return "실패 · 설정 확인 필요"
+    if (!validRecipient(number) || sim < 0) return "실패 · 설정 확인 필요"
     if (!permissionsGranted) return "실패 · 권한 필요"
-    if (sims.none { it.id == config.sim }) return "실패 · 선택한 SIM 없음"
+    if (sims.none { it.id == sim }) return "실패 · 선택한 SIM 없음"
     return try {
-        send(config.sim)
+        send(sim)
         null // SmsManager reports the actual result asynchronously.
     } catch (_: SecurityException) {
         "실패 · 권한 또는 기기 정책"
@@ -63,35 +60,48 @@ internal class SmsRelay(private val context: Context) {
 
     fun incoming(parts: List<Segment>): Unit = synchronized(RelayStore.lock) {
         val config = store.config()
-        submit(config, AUTO, prepare(config, parts) ?: return)
+        if (!config.enabled) {
+            val sample = store.selfTest() ?: return
+            val reply = sample.reply(parts, System.currentTimeMillis()) ?: return
+            val id = store.begin(TEST, consumeSelfTest = true) ?: return
+            send(sample.recipient, sample.sim, TEST, id, reply)
+            return
+        }
+        val outgoing = prepare(config, parts) ?: return
+        forward(config, outgoing)
     }
 
-    fun push(packageName: String, title: String, text: String): Unit = synchronized(RelayStore.lock) {
+    fun incomingMms(id: Long, message: Segment, subject: String, since: Long): Unit = synchronized(RelayStore.lock) {
+        if (!context.granted(Manifest.permission.READ_SMS) || since != store.mmsSince() ||
+            message.timestamp <= since) return
         val config = store.config()
-        submit(config, AUTO, preparePush(config, packageName, title, text) ?: return)
+        val outgoing = prepareMms(config, id, message, subject) ?: return
+        forward(config, outgoing)
     }
 
-    fun test(confirmed: Config): Unit = synchronized(RelayStore.lock) {
+    fun incomingSamsungNotification(senderUri: String?, timestamp: Long, body: String): Unit = synchronized(RelayStore.lock) {
+        val since = store.notificationSince()
+        if (!context.samsungNotificationAccess() || since <= 0 || timestamp < since) return
         val config = store.config()
-        if (confirmed != config || !config.valid()) return
-        send(config, TEST, store.begin(TEST) ?: return, store.testText())
+        val outgoing = prepareSamsungNotification(config, senderUri, timestamp, body, System.currentTimeMillis()) ?: return
+        forward(config, outgoing)
     }
 
-    private fun submit(config: Config, kind: String, outgoing: Outgoing) {
-        val id = store.begin(kind, outgoing.key, outgoing.event, outgoing.otherEvent, outgoing.text) ?: return
-        send(config, kind, id, outgoing.text)
+    private fun forward(config: Config, outgoing: Outgoing) {
+        val id = store.begin(AUTO, outgoing) ?: return
+        send(config.recipient, config.sim, AUTO, id, outgoing.text)
     }
 
     @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
-    private fun send(config: Config, kind: String, id: String, text: String) {
+    private fun send(number: String, sim: Int, kind: String, id: String, text: String) {
         val allowed = (kind == TEST || context.granted(Manifest.permission.RECEIVE_SMS)) &&
             context.granted(Manifest.permission.SEND_SMS) && context.granted(Manifest.permission.READ_PHONE_STATE)
-        val error = dispatch(config, allowed, context.activeSims()) { sim ->
+        val error = dispatch(number, sim, allowed, context.activeSims()) { subscription ->
             val manager = if (Build.VERSION.SDK_INT >= 31) {
-                requireNotNull(context.getSystemService(SmsManager::class.java)).createForSubscriptionId(sim)
+                requireNotNull(context.getSystemService(SmsManager::class.java)).createForSubscriptionId(subscription)
             } else {
-                SmsManager.getSmsManagerForSubscriptionId(sim)
+                SmsManager.getSmsManagerForSubscriptionId(subscription)
             }
             // The summary fits in one Unicode SMS. Fail closed on a stricter carrier limit.
             require(manager.divideMessage(text).size == 1)
@@ -99,7 +109,7 @@ internal class SmsRelay(private val context: Context) {
                 .setData(Uri.parse("cardrelay://sent/$kind/$id"))
             val callback = PendingIntent.getBroadcast(context, 0, sent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
-            manager.sendTextMessage(config.recipient, null, text, callback, null)
+            manager.sendTextMessage(number, null, text, callback, null)
         }
         if (error != null) store.finish(kind, id, error)
     }
@@ -111,7 +121,8 @@ class IncomingReceiver : BroadcastReceiver() {
         val result = goAsync()
         executor.execute {
             try {
-                if (!RelayStore(context).config().enabled) return@execute
+                val store = RelayStore(context)
+                if (!store.config().enabled && (store.selfTest()?.expiresAt ?: 0) <= System.currentTimeMillis()) return@execute
                 val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return@execute
                 val parts = messages.map {
                     Segment(it.originatingAddress ?: return@execute, it.timestampMillis, it.messageBody ?: return@execute)
@@ -121,27 +132,6 @@ class IncomingReceiver : BroadcastReceiver() {
                 // Malformed PDU or unavailable platform service. Never log message data.
             } finally {
                 result.finish()
-            }
-        }
-    }
-
-    companion object { private val executor = Executors.newSingleThreadExecutor() }
-}
-
-class CardNotificationListener : NotificationListenerService() {
-    override fun onNotificationPosted(sbn: StatusBarNotification) {
-        val notification = sbn.notification ?: return
-        if (notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
-        val extras = notification.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val text = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
-            ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString() ?: return
-        val context = applicationContext
-        executor.execute {
-            try {
-                SmsRelay(context).push(sbn.packageName, title, text)
-            } catch (_: RuntimeException) {
-                // Never log notification data.
             }
         }
     }

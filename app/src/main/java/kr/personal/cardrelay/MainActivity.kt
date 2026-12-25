@@ -1,8 +1,11 @@
 package kr.personal.cardrelay
 
+import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -13,9 +16,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -84,7 +84,7 @@ private val relayDark = darkColorScheme(
 private fun waiting() = if (isSystemInDarkTheme()) Color(0xFFF2BE6B) else Color(0xFF9A6400)
 private val digits = TextStyle(fontFeatureSettings = "tnum")
 
-private enum class Action { Save, Enable, Test }
+private enum class Action { Save, Enable, SelfTest }
 private const val INITIAL_PERMISSION_PROMPT = "initial_permission_prompt"
 
 @Composable
@@ -99,23 +99,26 @@ private fun SettingsScreen(activity: MainActivity, store: RelayStore, refresh: I
     var recipient by rememberSaveable(saved.recipient) { mutableStateOf(saved.recipient) }
     var sender by rememberSaveable(saved.sender) { mutableStateOf(saved.sender) }
     var secondSender by rememberSaveable(saved.secondSender) { mutableStateOf(saved.secondSender) }
-    var cardApp by rememberSaveable(saved.cardApp) { mutableStateOf(saved.cardApp) }
     var approvals by rememberSaveable(saved.approvals) { mutableStateOf(saved.approvals) }
     var cancellations by rememberSaveable(saved.cancellations) { mutableStateOf(saved.cancellations) }
+    var includeCumulative by rememberSaveable(saved.includeCumulative) { mutableStateOf(saved.includeCumulative) }
     var sim by rememberSaveable(saved.sim) { mutableIntStateOf(saved.sim) }
     var action by remember { mutableStateOf<Action?>(null) }
-    var picking by remember { mutableStateOf(false) }
+    var selfTestPhone by remember { mutableStateOf("") }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val say = { message: String -> scope.launch { snackbar.showSnackbar(message) }; Unit }
     val permissions = remember(refresh) { relayPermissions.map { activity.granted(it) } }
+    val mmsPermission = remember(refresh) { activity.granted(Manifest.permission.READ_SMS) }
+    val rcsPermission = remember(refresh) { activity.samsungNotificationAccess() }
     val missingPermissions = relayPermissions.filterIndexed { index, _ -> !permissions[index] }
     val sims = remember(refresh) { activity.activeSims() }
-    val notificationAccess = remember(refresh) {
-        Settings.Secure.getString(activity.contentResolver, "enabled_notification_listeners").orEmpty()
-            .split(":").any { it.substringBefore("/") == activity.packageName }
-    }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { reload() }
+    val mmsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        reload()
+        if (!allowed) say("MMS 읽기 권한을 허용하지 않았습니다. 앱 권한 설정에서 확인해 주세요.")
+    }
+    LaunchedEffect(saved.enabled, mmsPermission) { activity.syncMmsWatch() }
     LaunchedEffect(refresh) {
         if (refresh == 0 || store.prefs.getBoolean(INITIAL_PERMISSION_PROMPT, false)) return@LaunchedEffect
         store.prefs.edit().putBoolean(INITIAL_PERMISSION_PROMPT, true).apply()
@@ -128,11 +131,21 @@ private fun SettingsScreen(activity: MainActivity, store: RelayStore, refresh: I
         cancellations = cancellations,
         sim = sim,
         secondSender = phone(secondSender) ?: secondSender.trim(),
-        cardApp = cardApp.trim(),
+        includeCumulative = includeCumulative,
     )
     val dirty = draft != saved.copy(enabled = false)
     val editable = !saved.enabled
     val ready = draft.valid() && sims.any { it.id == sim }
+    val canSelfTest = editable && validRecipient(saved.recipient) && sims.any { it.id == sim } && permissions.all { it }
+    val selfTestNumber = phone(selfTestPhone).orEmpty()
+    var pendingSelfTest by remember(revision) {
+        mutableStateOf(store.selfTest()?.takeIf { it.expiresAt > System.currentTimeMillis() })
+    }
+    LaunchedEffect(pendingSelfTest) {
+        val sample = pendingSelfTest ?: return@LaunchedEffect
+        delay((sample.expiresAt - System.currentTimeMillis()).coerceIn(0L, SELF_TEST_DURATION))
+        pendingSelfTest = null
+    }
     val simName = sims.find { it.id == sim }?.label ?: "선택한 SIM을 사용할 수 없음"
     val canEnable = ready && !dirty && permissions.all { it }
     val kinds = listOfNotNull("승인".takeIf { approvals }, "취소".takeIf { cancellations }).joinToString(" · ")
@@ -143,11 +156,6 @@ private fun SettingsScreen(activity: MainActivity, store: RelayStore, refresh: I
         add(Stop("카드사 문자", listOf(saved.sender, saved.secondSender).filter { it.isNotEmpty() }
             .joinToString("\n").ifEmpty { "등록한 번호 없음" },
             "문자 수신 권한이 꺼져 있습니다".takeIf { !permissions[0] }))
-        if (saved.cardApp.isNotEmpty()) add(Stop("카드사 앱", activity.appLabel(saved.cardApp),
-            "알림 접근이 꺼져 있습니다".takeIf { !notificationAccess }) {
-            TextButton(onClick = { activity.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
-                contentPadding = PaddingValues(0.dp)) { Text("알림 접근 허용하기") }
-        })
         add(Stop("이 휴대폰에서 발송", savedSim?.label ?: if (saved.sim < 0) "SIM을 고르지 않음" else "선택한 SIM 없음",
             when {
                 !permissions[1] || !permissions[2] -> "문자 발송 권한이 꺼져 있습니다"
@@ -210,11 +218,43 @@ private fun SettingsScreen(activity: MainActivity, store: RelayStore, refresh: I
             }
 
             Spacer(Modifier.height(8.dp))
+            Text(if (mmsPermission) "MMS 전달 권한 허용됨" else "MMS는 문자 읽기 권한을 허용하면 전달할 수 있습니다.",
+                style = MaterialTheme.typography.bodyMedium)
+            if (!mmsPermission) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { mmsLauncher.launch(Manifest.permission.READ_SMS) }) { Text("MMS 권한 허용") }
+                    TextButton(onClick = {
+                        activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", activity.packageName, null)))
+                    }) { Text("앱 권한 설정") }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                Text(if (rcsPermission) "삼성 메시지 알림 접근 허용됨" else "채팅+ 결제 문자를 전달하려면 알림 접근을 허용하세요.",
+                    style = MaterialTheme.typography.bodyMedium)
+                if (!rcsPermission) {
+                    OutlinedButton(onClick = {
+                        activity.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    }) { Text("삼성 메시지 알림 접근 설정") }
+                }
+            }
             Text("최근 발송", style = MaterialTheme.typography.titleLarge)
             Status("마지막 자동 전달", store, AUTO, revision)
             Status("마지막 테스트", store, TEST, revision)
-            OutlinedButton(enabled = ready && !dirty && permissions[1] && permissions[2],
-                onClick = { action = Action.Test }, modifier = Modifier.fillMaxWidth()) { Text("테스트 문자 보내기") }
+            if (pendingSelfTest != null) {
+                Text("본인 번호에서 보낸 샘플 SMS를 기다리는 중입니다.", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = {
+                    if (!store.cancelSelfTest()) say("테스트 대기를 취소하지 못했습니다.")
+                }) { Text("테스트 대기 취소") }
+            } else {
+                OutlinedButton(enabled = canSelfTest, onClick = {
+                    selfTestPhone = ""
+                    action = Action.SelfTest
+                },
+                    modifier = Modifier.fillMaxWidth()) { Text("내 번호로 수신·전달 테스트") }
+                if (!canSelfTest) Text("자동 전달을 끄고 받는 전화번호를 저장한 뒤 문자 권한과 발송 SIM을 확인하세요.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
 
             Spacer(Modifier.height(8.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -229,16 +269,6 @@ private fun SettingsScreen(activity: MainActivity, store: RelayStore, refresh: I
                 Group("가져올 알림")
                 PhoneField("카드사 발신번호", sender) { sender = it }
                 PhoneField("두 번째 카드사 발신번호 (선택)", secondSender) { secondSender = it }
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("카드사 앱 알림 (선택)", style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(if (cardApp.isEmpty()) "고르지 않음" else activity.appLabel(cardApp),
-                            style = MaterialTheme.typography.bodyLarge)
-                    }
-                    if (cardApp.isNotEmpty()) TextButton(onClick = { cardApp = "" }) { Text("빼기") }
-                    TextButton(onClick = { picking = true }) { Text(if (cardApp.isEmpty()) "앱 고르기" else "바꾸기") }
-                }
                 Group("발송 SIM")
                 if (sims.isEmpty()) Text("사용할 수 있는 SIM이 없습니다. SIM과 전화 권한을 확인한 뒤 다시 불러오세요.",
                     style = MaterialTheme.typography.bodyMedium)
@@ -255,6 +285,7 @@ private fun SettingsScreen(activity: MainActivity, store: RelayStore, refresh: I
                 Group("전달할 결제")
                 Choice("결제 승인", approvals) { approvals = it }
                 Choice("결제 취소", cancellations) { cancellations = it }
+                Choice("누적 사용액 포함", includeCumulative) { includeCumulative = it }
                 if (!ready) Text("받는 번호와 카드사 번호를 서로 다르게 입력하고, SIM과 전달할 결제를 고르세요.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Button(enabled = ready && dirty, onClick = { action = Action.Save },
@@ -263,29 +294,56 @@ private fun SettingsScreen(activity: MainActivity, store: RelayStore, refresh: I
         }
     }
 
-    if (picking) AppPicker(activity, onDismiss = { picking = false }) { cardApp = it; picking = false }
 
     action?.let { current ->
         val title = when (current) {
             Action.Save -> "전달 설정을 저장할까요?"
             Action.Enable -> "자동 전달을 켤까요?"
-            Action.Test -> "테스트 문자를 보낼까요?"
+            Action.SelfTest -> "내 번호로 수신·전달을 테스트할까요?"
         }
         val senders = listOf(draft.sender, draft.secondSender).filter { it.isNotEmpty() }.joinToString(" · ")
         AlertDialog(onDismissRequest = { action = null }, title = { Text(title) },
-            text = { Text("받는 번호  ${draft.recipient}\n카드사 번호  $senders\n" +
-                (if (draft.cardApp.isNotEmpty()) "카드사 앱  ${activity.appLabel(draft.cardApp)}\n" else "") + "발송 회선  $simName\n전달 조건  $kinds" +
-                if (current == Action.Test) "\n\n보낼 내용\n${store.testText()}\n\n실제 SMS 1건을 발송합니다. 요금이 발생할 수 있습니다." else "") },
+            text = {
+                if (current == Action.SelfTest) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        PhoneField("내 휴대전화 번호", selfTestPhone) { selfTestPhone = it }
+                        Text("요약을 받을 번호  ${saved.recipient}\n발송 회선  $simName\n\n준비된 문자를 내 번호로 SMS 발송하세요. 5분 안에 수신하면 위 번호로 테스트 요약을 한 번 전달합니다. SMS 2건에 요금이 발생할 수 있습니다.")
+                    }
+                } else {
+                    val cumulative = if (draft.includeCumulative) "있으면 포함" else "제외"
+                    Text("받는 번호  ${draft.recipient}\n카드사 번호  $senders\n" +
+                        "발송 회선  $simName\n전달 조건  $kinds\n누적 사용액  $cumulative")
+                }
+            },
             dismissButton = { TextButton(onClick = { action = null }) { Text("닫기") } },
-            confirmButton = { TextButton(onClick = {
+            confirmButton = { TextButton(
+                enabled = current != Action.SelfTest || canSelfTest && validRecipient(selfTestNumber),
+                onClick = {
                 action = null
                 when (current) {
                     Action.Save -> say(if (store.save(draft)) "설정을 저장했습니다." else "설정을 저장하지 못했습니다. 입력값을 확인해 주세요.")
                     Action.Enable -> say(if (canEnable && store.save(draft.copy(enabled = true))) "자동 전달을 켰습니다."
                         else "자동 전달을 켜지 못했습니다. 권한과 SIM을 확인해 주세요.")
-                    Action.Test -> SmsRelay(activity).test(saved)
+                    Action.SelfTest -> {
+                        val sample = if (canSelfTest) store.armSelfTest(selfTestNumber, saved.recipient, sim) else null
+                        if (sample == null) {
+                            say("테스트를 시작하지 못했습니다. 번호와 SIM, 권한을 확인해 주세요.")
+                        } else {
+                            try {
+                                activity.startActivity(Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", sample.sender, null))
+                                    .putExtra("sms_body", sample.body))
+                            } catch (_: ActivityNotFoundException) {
+                                store.cancelSelfTest()
+                                say("SMS를 작성할 수 있는 메시지 앱을 찾지 못했습니다.")
+                            }
+                        }
+                    }
                 }
-            }) { Text(when (current) { Action.Save -> "저장"; Action.Enable -> "켜기"; Action.Test -> "발송" }) } })
+            }) { Text(when (current) {
+                Action.Save -> "저장"
+                Action.Enable -> "켜기"
+                Action.SelfTest -> "메시지 앱 열기"
+            }) } })
     }
 }
 
@@ -305,49 +363,7 @@ private fun PermissionBar(request: () -> Unit, openSettings: () -> Unit) {
     }
 }
 
-private class App(val label: String, val packageName: String)
-
-@Suppress("DEPRECATION")
-private fun MainActivity.launcherApps(): List<App> =
-    packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-        .map { App(it.loadLabel(packageManager).toString(), it.activityInfo.packageName) }
-        .filter { it.packageName != packageName }.distinctBy { it.packageName }.sortedBy { it.label }
-
-private fun MainActivity.appLabel(app: String): String = try {
-    packageManager.getApplicationInfo(app, 0).loadLabel(packageManager).toString()
-} catch (_: android.content.pm.PackageManager.NameNotFoundException) {
-    "설치되지 않은 앱 ($app)"
-}
-
-@Composable
-private fun AppPicker(activity: MainActivity, onDismiss: () -> Unit, pick: (String) -> Unit) {
-    val apps = remember { activity.launcherApps() }
-    var query by rememberSaveable { mutableStateOf("") }
-    val shown = apps.filter { it.label.contains(query.trim(), ignoreCase = true) }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("결제 알림을 보내는 카드사 앱") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text("앱 이름 검색") })
-                if (shown.isEmpty()) Text("찾는 앱이 없습니다. 카드사 앱이 설치되어 있는지 확인하세요.",
-                    style = MaterialTheme.typography.bodyMedium)
-                LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                    items(shown, key = { it.packageName }) { app ->
-                        Column(Modifier.fillMaxWidth().clickable(role = Role.Button) { pick(app.packageName) }
-                            .heightIn(min = 48.dp).padding(vertical = 8.dp)) {
-                            Text(app.label, style = MaterialTheme.typography.bodyLarge)
-                            Text(app.packageName, style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {}, dismissButton = { TextButton(onClick = onDismiss) { Text("닫기") } })
-}
-
-private class Stop(val name: String, val value: String, val problem: String? = null,
-    val fix: (@Composable () -> Unit)? = null)
+private class Stop(val name: String, val value: String, val problem: String? = null)
 
 // 출발지에서 받는 번호까지 레일로 잇는다. 각 정류장이 자기 구간의 색을 가지며, 끊긴 구간은 빨간색이다.
 @Composable
@@ -376,7 +392,6 @@ private fun Route(stops: List<Stop>, live: Boolean) {
                     Text(stop.value, style = MaterialTheme.typography.titleMedium.merge(digits))
                     stop.problem?.let {
                         Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-                        stop.fix?.invoke()
                     }
                 }
             }

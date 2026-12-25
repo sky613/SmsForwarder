@@ -10,25 +10,25 @@ class SmsRelayTest {
     private val dual = listOf(Sim(8, "SIM 1"), Sim(42, "SIM 2"))
 
     @Test fun deniedPermissionPreventsModemCall() {
-        assertEquals("실패 · 권한 필요", dispatch(selected, false, dual) { fail("발송 시도") })
+        assertEquals("실패 · 권한 필요", dispatch(selected.recipient, selected.sim, false, dual) { fail("발송 시도") })
     }
 
     @Test fun dualSimUsesSelectedSubscriptionAfterOrderChange() {
         for (sims in listOf(dual, dual.reversed())) {
             val calls = mutableListOf<Int>()
-            assertNull(dispatch(selected, true, sims) { calls.add(it) })
+            assertNull(dispatch(selected.recipient, selected.sim, true, sims) { calls.add(it) })
             assertEquals(listOf(42), calls)
         }
     }
 
     @Test fun removedSimNeverFallsBackToDefault() {
         assertEquals("실패 · 선택한 SIM 없음",
-            dispatch(selected, true, dual.take(1)) { fail("다른 SIM 사용") })
+            dispatch(selected.recipient, selected.sim, true, dual.take(1)) { fail("다른 SIM 사용") })
     }
 
     @Test fun modemAndPermissionExceptionsAreFailures() {
-        assertEquals("실패 · SMS 발송 요청 오류", dispatch(selected, true, dual) { throw IllegalStateException() })
-        assertEquals("실패 · 권한 또는 기기 정책", dispatch(selected, true, dual) { throw SecurityException() })
+        assertEquals("실패 · SMS 발송 요청 오류", dispatch(selected.recipient, selected.sim, true, dual) { throw IllegalStateException() })
+        assertEquals("실패 · 권한 또는 기기 정책", dispatch(selected.recipient, selected.sim, true, dual) { throw SecurityException() })
     }
 
     @Test fun systemResultDeterminesSuccess() {
@@ -38,10 +38,13 @@ class SmsRelayTest {
         assertTrue(sentState(SmsManager.RESULT_ERROR_GENERIC_FAILURE).startsWith("실패"))
     }
 
-    @Test fun testMessageReusesLastSummaryWithinOneSms() {
-        assertEquals("카드 알림 전달 테스트입니다.", testMessage(null))
-        val longest = Payment("취소", "999,999,999", "가".repeat(24), "12/31 23:59").summary()
-        assertEquals("[테스트] $longest", testMessage(longest))
-        assertTrue(testMessage(longest).length <= 70) // 한글 SMS 1건 한도
+    @Test fun crossSourceDuplicateUsesOnlyRecentMarksFromTheOppositePath() {
+        val now = 200_000L
+        assertTrue(isRecentOtherSource(now - 1000, false, now))
+        assertTrue(isRecentOtherSource(-(now - 1000), true, now))
+        assertFalse(isRecentOtherSource(now - 1000, true, now))
+        assertFalse(isRecentOtherSource(-(now - 1000), false, now))
+        assertFalse(isRecentOtherSource(now - NOTIFICATION_WINDOW - 1, false, now))
+        assertFalse(isRecentOtherSource(0, true, now))
     }
 }

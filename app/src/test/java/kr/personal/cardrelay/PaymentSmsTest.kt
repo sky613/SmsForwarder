@@ -19,13 +19,121 @@ class PaymentSmsTest {
         listOf(Segment(origin, timestamp, body))
 
     @Test fun approvalHasOnlyPaymentFields() {
-        assertEquals("승인 12,300원\n봄빛 문구점\n03/14 09:08", prepare(config, parts(sample))?.text)
+        assertEquals("승인 12,300원\n봄빛 문구점\n03/14 09:08\n누적 240,800원", prepare(config, parts(sample))?.text)
+    }
+
+    @Test fun cumulativeIsOptionalAndDoesNotChangeCrossSourceIdentity() {
+        val base = sample.replace("누적 240,800원\n", "")
+        val expected = "승인 12,300원\n봄빛 문구점\n03/14 09:08"
+        val plain = requireNotNull(prepare(config, parts(base)))
+        assertEquals(expected, plain.text)
+        assertEquals(plain.transaction, prepare(config, parts(sample))?.transaction)
+        val excluded = requireNotNull(prepare(config.copy(includeCumulative = false), parts(sample)))
+        assertEquals(expected, excluded.text)
+        assertEquals(plain.transaction, excluded.transaction)
+        assertEquals("$expected\n누적 0원", prepare(config, parts("$base\n누적 사용액: 0원"))?.text)
+        assertEquals(expected, prepare(config, parts("$sample\n누적 500원"))?.text)
+    }
+
+    @Test fun cumulativeFitsOneUnicodeSmsWithoutLosingAmounts() {
+        val merchant = "가".repeat(24)
+        val body = "승인 999,999,999원 2028-03-14 09:08 $merchant\n누적 888,888,888원"
+        val text = requireNotNull(prepare(config, parts(body))).text
+        assertEquals("승인 999999999원\n$merchant\n2028/03/14 09:08\n누적 888888888원", text)
+        assertTrue(text.length <= 70)
+    }
+
+    @Test fun downloadedMmsUsesPaymentAndSenderFiltersAndStableMessageIdentity() {
+        val message = parts(sample).single()
+        val mms = requireNotNull(prepareMms(config, 10, message, "알림"))
+        assertEquals(prepare(config, listOf(message))?.text, mms.text)
+        assertEquals(mms, prepareMms(config, 10, message, "알림"))
+        assertNotEquals(mms.key, prepareMms(config, 11, message, "알림")?.key)
+        assertEquals("취소 12,300원\n봄빛 문구점\n03/14 09:08\n누적 240,800원",
+            prepareMms(config, 12, message.copy(body = sample.replace("승인", "취소")), "알림")?.text)
+        assertNull(prepareMms(config.copy(enabled = false), 10, message, "알림"))
+        assertNull(prepareMms(config, 10, message.copy(origin = "15990000"), "알림"))
+        assertNull(prepareMms(config, 10, message.copy(body = "$sample\nOTP 123456"), "알림"))
+        val encoded = "인증번호".toByteArray(Charsets.UTF_8).toString(Charsets.ISO_8859_1)
+        val subject = requireNotNull(decodeMmsSubject(encoded, 106))
+        assertEquals("인증번호", subject)
+        assertNull(prepareMms(config, 10, message, subject))
+    }
+
+    @Test fun samsungNotificationRequiresRegisteredTelephoneUriAndFreshPaymentText() {
+        val now = 200_000L
+        val uri = "tel:+82 1588-0000"
+        val result = requireNotNull(prepareSamsungNotification(config, uri, now, sample, now))
+        assertTrue(result.fromNotification)
+        assertEquals(result, prepareSamsungNotification(config, uri, now, sample, now))
+        val sms = requireNotNull(prepare(config, parts(sample, timestamp = now)))
+        assertEquals(sms.text, result.text)
+        assertEquals(sms.transaction, result.transaction)
+        assertNotEquals(sms.key, result.key)
+        val cancellation = sample.replace("승인", "취소")
+        assertEquals("취소 12,300원\n봄빛 문구점\n03/14 09:08\n누적 240,800원",
+            prepareSamsungNotification(config, uri, now, cancellation, now)?.text)
+        assertNull(prepareSamsungNotification(config, null, now, sample, now))
+        assertNull(prepareSamsungNotification(config, "1588-0000", now, sample, now))
+        assertNull(prepareSamsungNotification(config, "tel:1599-0000", now, sample, now))
+        assertNull(prepareSamsungNotification(config, uri, now - NOTIFICATION_WINDOW - 1, sample, now))
+        assertNull(prepareSamsungNotification(config, uri, now, "$sample\nO T P 123456", now))
+        assertNull(prepareSamsungNotification(config.copy(enabled = false), uri, now, sample, now))
+    }
+
+    @Test fun acceptsShinhanAmountAndDateJoinedByParenthesizedInstallment() {
+        val body = "신한카드(1234)승인 김*수\n12,300원(일시불)03/14 09:08 봄빛 문구점\n누적240,800원"
+        val expected = "승인 12,300원\n봄빛 문구점\n03/14 09:08\n누적 240,800원"
+        assertEquals(expected, prepare(config, parts("[Web발신]\n$body"))?.text)
+        assertEquals(expected, prepare(config, parts("[Web발신]\n알림\n\n$body".replace("일시불", "3개월")))?.text)
+        assertNull(prepare(config, parts(body.replace("일시불", "인증번호"))))
+        assertNull(prepare(config, parts(body, "15990000")))
+    }
+
+    @Test fun acceptsCommonFieldLabelsSeparatorsAndDateStyles() {
+        val compact = "[테스트카드]|이용처: 봄빛 문구점;승인금액: ₩12,300|거래일시: 2028-02-29 9:08|처리상태: 승인"
+        val korean = "매장명: 봄빛 문구점\n결제금액: KRW -12,300\n취소일시: 3월 14일 9:08\n결제취소"
+        assertEquals("승인 12,300원\n봄빛 문구점\n2028/02/29 09:08", prepare(config, parts(compact))?.text)
+        assertEquals("취소 12,300원\n봄빛 문구점\n03/14 09:08", prepare(config, parts(korean))?.text)
+        assertNull(prepare(config, parts(compact.replace("2028", "2027"))))
+        assertNull(prepare(config, parts(compact.replace("₩", "USD "))))
+        assertNull(prepare(config, parts("$compact|이용금액: 1,000원")))
+        assertNull(prepare(config, parts("$compact|OTP: 123456")))
+        assertNull(prepare(config, parts(compact.replace("|처리상태: 승인", ""))))
+    }
+
+    @Test fun selfTestOnlyAcceptsItsExactSampleFromTheTestSenderBeforeExpiry() {
+        val now = 1000L
+        val body = "${SELF_TEST_PREFIX}승인 100원 01/01 00:00 샘플ABCDEFGHIJ"
+        val test = SelfTest(config.recipient, "01000000001", config.sim, body, now + SELF_TEST_DURATION)
+        val input = parts(body, "+82 10-0000-0000")
+        val reply = "[테스트] 승인 100원\n샘플ABCDEFGHIJ\n01/01 00:00"
+        assertEquals(reply, test.reply(input, now))
+        assertTrue(reply.length <= 70) // 한글 SMS 1건 한도
+        assertNull(test.reply(parts(body), now))
+        assertNull(test.reply(parts(body, test.recipient), now))
+        assertNull(test.reply(parts(body.replace("100원", "200원"), test.sender), now))
+        assertNull(test.reply(parts(reply, test.sender), now))
+        assertNull(test.reply(input, test.expiresAt))
+        assertNull(prepare(config, parts(body)))
+        assertFalse(config.copy(sender = config.recipient).valid())
+    }
+
+    @Test fun overseasWonApprovalAndNegativeCancellationAreForwarded() {
+        val overseas = "[Web발신]\n삼성1234해외승인 김*수\nKRW 45,600\n03/15 11:20 EXAMPLE*"
+        val cancellation = "[Web발신]\n[삼성카드]\n삼성1234취소 김*수\n-12,300원 일시불\n03/14 09:08 봄빛 문구점"
+        assertEquals("승인 45,600원\nEXAMPLE*\n03/15 11:20", prepare(config, parts(overseas))?.text)
+        assertEquals("취소 12,300원\n봄빛 문구점\n03/14 09:08", prepare(config, parts(cancellation))?.text)
+        assertNull(prepare(config, parts(cancellation.replace("취소", "승인"))))
+        assertNull(prepare(config, parts(overseas.replace("KRW", "USD"))))
+        assertNull(prepare(config, parts("$overseas\n해외 결제 안내")))
+        assertNull(prepare(config, parts("$overseas\n인증번호 123456")))
     }
 
     @Test fun cancellationAndTypePreferences() {
         for (kind in listOf("취소", "승인취소")) {
             val sms = parts(sample.replace("승인", kind))
-            assertEquals("취소 12,300원\n봄빛 문구점\n03/14 09:08", prepare(config, sms)?.text)
+            assertEquals("취소 12,300원\n봄빛 문구점\n03/14 09:08\n누적 240,800원", prepare(config, sms)?.text)
             assertNull(prepare(config.copy(cancellations = false), sms))
         }
         assertNull(prepare(config.copy(approvals = false), parts(sample)))
@@ -43,7 +151,7 @@ class PaymentSmsTest {
             상태: 승인
         """.trimIndent()
         val cancellation = "03/14 09:08 봄빛 문구점 삼성카드 12,300원 결제 승인 취소"
-        assertEquals("승인 12,300원\n봄빛 문구점\n03/14 09:08", prepare(config, parts(approval))?.text)
+        assertEquals("승인 12,300원\n봄빛 문구점\n03/14 09:08\n누적 240,800원", prepare(config, parts(approval))?.text)
         assertEquals("취소 12,300원\n봄빛 문구점\n03/14 09:08", prepare(config, parts(cancellation))?.text)
         assertNull(prepare(config.copy(cancellations = false), parts(cancellation)))
     }
@@ -151,43 +259,5 @@ class PaymentSmsTest {
         assertNull(prepare(config.copy(sim = -1), parts(sample)))
         assertNull(prepare(config.copy(recipient = config.sender), parts(sample)))
         assertNull(prepare(config.copy(recipient = "119"), parts(sample)))
-    }
-
-    @Test fun pushFromDesignatedCardAppIsForwardedWithoutOtp() {
-        val app = config.copy(cardApp = "com.example.card")
-        val body = "12,300원 일시불\n03/14 09:08\n봄빛 문구점"
-        val push = requireNotNull(preparePush(app, "com.example.card", "삼성카드 승인", body))
-        assertEquals("승인 12,300원\n봄빛 문구점\n03/14 09:08", push.text)
-        assertEquals(push, preparePush(app, "com.example.card", "삼성카드 승인", body))
-        // 제목이 일반 안내여도 본문에 모든 필드가 있으면 전달한다.
-        assertEquals(push.text, preparePush(app, "com.example.card", "결제 알림", "승인 $body")?.text)
-        assertEquals("취소 12,300원\n봄빛 문구점\n03/14 09:08",
-            preparePush(app, "com.example.card", "승인취소", body)?.text)
-        assertNull(preparePush(app.copy(cancellations = false), "com.example.card", "승인취소", body))
-        assertNull(preparePush(app, "com.example.other", "삼성카드 승인", body))
-        assertNull(preparePush(config, "com.example.card", "삼성카드 승인", body))
-        assertNull(preparePush(app.copy(enabled = false), "com.example.card", "삼성카드 승인", body))
-        assertNull(preparePush(app, "com.example.card", "인증번호 안내", "승인 $body"))
-        assertNull(preparePush(app, "com.example.card", "OTP", "승인 $body"))
-        assertNull(preparePush(app, "com.example.card", "삼성카드 승인", "$body\n인증번호 123456"))
-        assertFalse(config.copy(cardApp = "not a package").valid())
-    }
-
-    @Test fun smsAndPushOfSameTransactionBlockEachOtherOnly() {
-        val app = config.copy(cardApp = "com.example.card")
-        val sms = requireNotNull(prepare(app, parts(sample)))
-        // 가맹점 표기가 달라도 상태·금액·시각이 같으면 같은 거래다.
-        val push = requireNotNull(preparePush(app, "com.example.card", "삼성카드 승인", "12,300원\n03/14 09:08\n봄빛문구점"))
-        assertEquals(sms.event, push.otherEvent)
-        assertEquals(push.event, sms.otherEvent)
-        // 같은 경로의 별도 거래는 서로 막지 않는다.
-        val secondSms = requireNotNull(prepare(app, parts(sample, timestamp = 1100)))
-        assertNotEquals(sms.key, secondSms.key)
-        assertNotEquals(sms.event, secondSms.otherEvent)
-        for (other in listOf(
-            preparePush(app, "com.example.card", "삼성카드 승인", "12,400원\n03/14 09:08\n봄빛 문구점"),
-            preparePush(app, "com.example.card", "삼성카드 승인", "12,300원\n03/14 09:09\n봄빛 문구점"),
-            preparePush(app, "com.example.card", "삼성카드 승인취소", "12,300원\n03/14 09:08\n봄빛 문구점"),
-        )) assertNotEquals(sms.event, requireNotNull(other).otherEvent)
     }
 }

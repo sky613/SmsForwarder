@@ -1,14 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-feature android:name="android.hardware.telephony" android:required="true" />
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
-    <!-- 카드사 앱을 이름으로 고르기 위해 실행 가능한 앱 목록만 조회한다. -->
     <queries>
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
+        <package android:name="com.samsung.android.messaging" />
     </queries>
     <application
         android:label="카드 알림 전달"
@@ -30,8 +28,15 @@
             </intent-filter>
         </receiver>
         <receiver android:name=".SentReceiver" android:exported="false" />
-        <service android:name=".CardNotificationListener" android:exported="true"
-            android:label="카드 알림 전달"
+        <receiver android:name=".MmsBootReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+        <service android:name=".MmsWatchService" android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".SamsungMessagesListener" android:exported="false"
+            android:label="카드 알림 전달 — 삼성 메시지"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
